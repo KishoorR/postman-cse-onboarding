@@ -1,0 +1,8 @@
+workflows:
+  syncSpecToCollection:
+    - spec: ../openapi.yaml
+      collection: ../postman/collections/payment-refund-api
+    - spec: ../openapi.yaml
+      collection: ../postman/collections/[Smoke] payment-refund-api
+    - spec: ../openapi.yaml
+      collection: ../postman/collections/[Contract] payment-refund-api
