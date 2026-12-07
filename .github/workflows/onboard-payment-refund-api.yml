@@ -1,0 +1,45 @@
+# Per-service caller. This file is the only thing a team writes to onboard a service.
+# Everything service-specific lives here; everything universal lives in _onboard-service.yml.
+
+name: Onboard payment-refund-api
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-gate:
+        description: "report (failures are warnings) or enforce (failures fail the run)"
+        type: choice
+        options: [report, enforce]
+        default: report
+  push:
+    branches: [main]
+    # Re-onboard only when the contract changes. Generated commits touch postman/ and
+    # .postman/, not openapi.yaml, so they cannot retrigger this workflow (no loop).
+    paths:
+      - services/payment-refund-api/openapi.yaml
+
+jobs:
+  onboard:
+    uses: ./.github/workflows/_onboard-service.yml
+    permissions:
+      contents: write
+      actions: write
+    with:
+      project-name: payment-refund-api
+      service-dir: services/payment-refund-api
+      domain: payments
+      domain-code: PAY
+      environments-json: '["dev","qa","uat","prod"]'
+      # From the spec's servers block. These are illustrative example.com hosts, not live
+      # endpoints. At the customer, the platform team supplies the real API Gateway URLs.
+      env-runtime-urls-json: >-
+        {"dev":"https://api-dev.payments.example.com/v2",
+         "qa":"https://api-qa.payments.example.com/v2",
+         "uat":"https://api-uat.payments.example.com/v2",
+         "prod":"https://api.payments.example.com/v2"}
+      test-target: mock
+      test-gate: ${{ inputs.test-gate || 'report' }}
+    secrets:
+      POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+      POSTMAN_ACCESS_TOKEN: ${{ secrets.POSTMAN_ACCESS_TOKEN }}
+      GH_FALLBACK_TOKEN: ${{ secrets.GH_FALLBACK_TOKEN }}

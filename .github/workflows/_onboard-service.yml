@@ -1,0 +1,285 @@
+# Reusable onboarding template: one copy, owned by the platform team.
+# Each service calls it with a ~25-line caller workflow (see onboard-payment-refund-api.yml).
+#
+# Chain: preflight -> resolve Postman token -> postman-api-onboarding-action
+#        (bootstrap -> repo-sync) -> verify assets via Postman API -> run smoke + contract tests
+#
+# Versions are pinned to immutable tags checked on 2026-12-01:
+#   postman-cs/postman-resolve-service-token-action v2.2.6
+#   postman-cs/postman-api-onboarding-action      v4.3.0 (wraps bootstrap v2.23.3, repo-sync v3.0.1)
+
+name: _onboard-service (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      project-name:
+        description: Postman project / workspace name for the service.
+        type: string
+        required: true
+      service-dir:
+        description: Repo-relative service folder. Holds openapi.yaml; generated postman/ and .postman/ land here.
+        type: string
+        required: true
+      domain:
+        description: Business domain label (used for governance mapping).
+        type: string
+        default: ''
+      domain-code:
+        description: Short domain code used in workspace naming.
+        type: string
+        default: ''
+      environments-json:
+        description: JSON array of environment slugs to create in Postman.
+        type: string
+        default: '["prod"]'
+      env-runtime-urls-json:
+        description: JSON map of environment slug to the service's real base URL (provided by the platform team).
+        type: string
+        default: '{}'
+      mock-visibility:
+        description: public or private mock server.
+        type: string
+        default: public
+      test-gate:
+        description: "report = tests run and results are published, failures are warnings. enforce = any failed test fails the job."
+        type: string
+        default: report
+      test-target:
+        description: "mock = run tests against the Postman mock environment (no live service needed). Otherwise an environment slug from environments-json."
+        type: string
+        default: mock
+    secrets:
+      POSTMAN_API_KEY:
+        required: true
+      POSTMAN_ACCESS_TOKEN:
+        required: false
+      GH_FALLBACK_TOKEN:
+        required: false
+    outputs:
+      workspace-url:
+        value: ${{ jobs.onboard.outputs.workspace-url }}
+
+jobs:
+  onboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Two runs against the same workspace can race and create duplicate mocks/monitors
+    # (repo-sync README). Serialize per service; never cancel a run that is mid-write.
+    concurrency:
+      group: postman-onboard-${{ inputs.project-name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write   # commit generated postman/ and .postman/ files
+      actions: write    # per upstream README; generated workflow files
+    outputs:
+      workspace-url: ${{ steps.onboard.outputs.workspace-url }}
+    env:
+      SPEC_PATH: ${{ inputs.service-dir }}/openapi.yaml
+      # Pin the spec URL to the exact commit being onboarded, not to a moving branch.
+      SPEC_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/${{ inputs.service-dir }}/openapi.yaml
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      # ---------- 1. Preflight (assignment "Practical Setup Notes") ----------
+      - name: Preflight - credentials present, spec fetchable, inputs valid
+        shell: bash
+        env:
+          HAS_API_KEY: ${{ secrets.POSTMAN_API_KEY != '' }}
+          HAS_ACCESS_TOKEN: ${{ secrets.POSTMAN_ACCESS_TOKEN != '' }}
+          HAS_FALLBACK: ${{ secrets.GH_FALLBACK_TOKEN != '' }}
+          TEST_GATE: ${{ inputs.test-gate }}
+          ENVS: ${{ inputs.environments-json }}
+          URLS: ${{ inputs.env-runtime-urls-json }}
+        run: |
+          set -euo pipefail
+          fail=0
+          [ "$HAS_API_KEY" = "true" ] || { echo "::error::POSTMAN_API_KEY secret is not set"; fail=1; }
+          if [ "$HAS_ACCESS_TOKEN" = "true" ]; then
+            echo "POSTMAN_ACCESS_TOKEN is set: it will be passed through (session token, expires - see README)."
+          else
+            echo "::notice::POSTMAN_ACCESS_TOKEN not set: a token will be minted from POSTMAN_API_KEY. This only works with a Postman service-account key."
+          fi
+          [ "$HAS_FALLBACK" = "true" ] || echo "::warning::GH_FALLBACK_TOKEN not set: repository variable writes and workflow-file pushes may fail with the default GITHUB_TOKEN."
+          [ -f "$SPEC_PATH" ] || { echo "::error::Spec not found at $SPEC_PATH"; fail=1; }
+          case "$TEST_GATE" in report|enforce) ;; *) echo "::error::test-gate must be report or enforce"; fail=1;; esac
+          echo "$ENVS" | jq -e 'type=="array" and length>0' >/dev/null || { echo "::error::environments-json must be a non-empty JSON array"; fail=1; }
+          echo "$URLS" | jq -e 'type=="object"' >/dev/null || { echo "::error::env-runtime-urls-json must be a JSON object"; fail=1; }
+          # The action fetches spec-url from the runner. A private repo returns 404 here.
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$SPEC_URL")
+          if [ "$code" != "200" ]; then
+            echo "::error::spec-url returned HTTP $code: $SPEC_URL (is the repo public?)"; fail=1
+          else
+            echo "spec-url OK: $SPEC_URL"
+          fi
+          exit $fail
+
+      # ---------- 2. Postman access token ----------
+      # If POSTMAN_ACCESS_TOKEN is set, the resolver passes it through and looks up the team id.
+      # If it is empty, the resolver mints a fresh token from a service-account POSTMAN_API_KEY.
+      - name: Resolve Postman access token and team id
+        id: postman-token
+        uses: postman-cs/postman-resolve-service-token-action@v2.2.6
+        with:
+          postman-api-key: ${{ secrets.POSTMAN_API_KEY }}
+          postman-access-token: ${{ secrets.POSTMAN_ACCESS_TOKEN }}
+          postman-region: us
+
+      # ---------- 3. Onboard: bootstrap + repo-sync ----------
+      - name: Onboard service into Postman
+        id: onboard
+        uses: postman-cs/postman-api-onboarding-action@v4.3.0
+        with:
+          project-name: ${{ inputs.project-name }}
+          working-directory: ${{ inputs.service-dir }}
+          spec-url: ${{ env.SPEC_URL }}
+          spec-path: openapi.yaml            # relative to working-directory; used for repo metadata
+          domain: ${{ inputs.domain }}
+          domain-code: ${{ inputs.domain-code }}
+          environments-json: ${{ inputs.environments-json }}
+          env-runtime-urls-json: ${{ inputs.env-runtime-urls-json }}
+          mock-visibility: ${{ inputs.mock-visibility }}
+          mock-environment-enabled: 'true'   # separate env whose baseUrl is the mock; lets us test with no live service
+          generate-ci-workflow: 'false'      # the platform team owns CI templates; tests run in step 5 instead
+          skip-built-in-tests: 'true'        # built-in run is warning-only; step 5 runs them with an explicit gate
+          credential-preflight: enforce      # fail before creating anything if API key and token belong to different orgs
+          repo-write-mode: commit-and-push
+          postman-region: us
+          postman-api-key: ${{ secrets.POSTMAN_API_KEY }}
+          postman-access-token: ${{ steps.postman-token.outputs.token }}
+          postman-team-id: ${{ steps.postman-token.outputs.team-id }}
+          github-token: ${{ github.token }}
+          gh-fallback-token: ${{ secrets.GH_FALLBACK_TOKEN }}
+
+      # ---------- 4. Verify the assets exist (do not trust job status alone) ----------
+      - name: Verify Postman assets via the Postman API
+        shell: bash
+        env:
+          POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+          WORKSPACE_ID: ${{ steps.onboard.outputs.workspace-id }}
+          SPEC_ID: ${{ steps.onboard.outputs.spec-id }}
+          COLLECTIONS_JSON: ${{ steps.onboard.outputs.collections-json }}
+          ENV_UIDS_JSON: ${{ steps.onboard.outputs.environment-uids-json }}
+          SERVICE_DIR: ${{ inputs.service-dir }}
+        run: |
+          set -euo pipefail
+          [ -n "$WORKSPACE_ID" ] || { echo "::error::onboarding returned no workspace-id"; exit 1; }
+          # Matches by uid or id, since action outputs may use either form.
+          ws=$(curl -fsS -H "X-Api-Key: $POSTMAN_API_KEY" "https://api.getpostman.com/workspaces/$WORKSPACE_ID")
+          ws_cols=$(echo "$ws" | jq -r '[.workspace.collections[]? | .uid, .id] | join(" ")')
+          ws_envs=$(echo "$ws" | jq -r '[.workspace.environments[]? | .uid, .id] | join(" ")')
+          fail=0
+          for role in baseline smoke contract; do
+            uid=$(echo "$COLLECTIONS_JSON" | jq -r --arg r "$role" '.[$r] // empty')
+            if [ -n "$uid" ] && [[ " $ws_cols " == *" $uid "* ]]; then
+              echo "OK  $role collection $uid is in the workspace"
+            else
+              echo "::error::$role collection '${uid:-missing}' not found in workspace"; fail=1
+            fi
+          done
+          for uid in $(echo "$ENV_UIDS_JSON" | jq -r '.[]'); do
+            if [[ " $ws_envs " == *" $uid "* ]]; then echo "OK  environment $uid is in the workspace"
+            else echo "::error::environment $uid not found in workspace"; fail=1; fi
+          done
+          [ -n "$SPEC_ID" ] && echo "OK  spec-id returned: $SPEC_ID (confirm it in Spec Hub)" || { echo "::error::no spec-id returned"; fail=1; }
+          [ -f "$SERVICE_DIR/.postman/resources.yaml" ] && echo "OK  .postman/resources.yaml written" || echo "::warning::.postman/resources.yaml not found on runner"
+          exit $fail
+
+      # ---------- 5. Run smoke + contract collections with an explicit gate ----------
+      - name: Run smoke and contract collections (Postman CLI)
+        id: tests
+        shell: bash
+        env:
+          POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+          COLLECTIONS_JSON: ${{ steps.onboard.outputs.collections-json }}
+          ENV_UIDS_JSON: ${{ steps.onboard.outputs.environment-uids-json }}
+          MOCK_ENV_UID: ${{ steps.onboard.outputs.mock-environment-uid }}
+          MOCK_AUTH_REQUIRED: ${{ steps.onboard.outputs.mock-auth-required }}
+          MOCK_URL: ${{ steps.onboard.outputs.mock-url }}
+          SPEC_FILE: ${{ inputs.service-dir }}/openapi.yaml
+          TEST_TARGET: ${{ inputs.test-target }}
+          TEST_GATE: ${{ inputs.test-gate }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/postman-junit"
+          if ! command -v postman >/dev/null 2>&1; then
+            curl -fsSL https://dl-cli.pstmn.io/install/unix.sh | sh
+            export PATH="$HOME/.postman/cli:$PATH"
+          fi
+          postman login --with-api-key "$POSTMAN_API_KEY" >/dev/null || { echo "::error::Postman CLI login failed"; exit 1; }
+
+          if [ "$TEST_TARGET" = "mock" ]; then ENV_UID="$MOCK_ENV_UID"
+          else ENV_UID=$(echo "$ENV_UIDS_JSON" | jq -r --arg e "$TEST_TARGET" '.[$e] // empty'); fi
+          [ -n "$ENV_UID" ] || { echo "::error::no environment uid for test-target '$TEST_TARGET'"; exit 1; }
+          echo "Testing against $TEST_TARGET environment $ENV_UID"
+
+          EXTRA=()
+          if [ "$MOCK_AUTH_REQUIRED" = "true" ]; then EXTRA+=(--env-var "postmanPrivateMockApiKey=$POSTMAN_API_KEY"); fi
+          # The mock stores examples under the spec server's path (e.g. /v2/refunds), but the
+          # mock environment's baseUrl is the bare mock host. Append the server path so routes match.
+          if [ "$TEST_TARGET" = "mock" ] && [ -n "$MOCK_URL" ]; then
+            SERVER_URL=$(awk '/^servers:/{s=1;next} s&&/url:/{print $NF; exit}' "$SPEC_FILE" | tr -d "\"'")
+            BASE_PATH=$(echo "$SERVER_URL" | sed -E 's#^[a-z]+://[^/]+##; s#/$##')
+            echo "Mock base path from spec servers[0]: '${BASE_PATH:-/}'"
+            EXTRA+=(--env-var "baseUrl=${MOCK_URL%/}${BASE_PATH}")
+          fi
+
+          failed=0
+          for role in smoke contract; do
+            uid=$(echo "$COLLECTIONS_JSON" | jq -r --arg r "$role" '.[$r] // empty')
+            [ -n "$uid" ] || { echo "::error::no $role collection uid"; failed=1; continue; }
+            if postman collection run "$uid" -e "$ENV_UID" "${EXTRA[@]}" \
+                 --reporters cli,junit --reporter-junit-export "$RUNNER_TEMP/postman-junit/$role.xml"; then
+              echo "$role: all tests passed"
+            else
+              echo "::warning::$role collection reported failures (see JUnit artifact)"; failed=1
+            fi
+          done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          if [ "$failed" = "1" ] && [ "$TEST_GATE" = "enforce" ]; then
+            echo "::error::test-gate=enforce and tests failed"; exit 1
+          fi
+          exit 0
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: postman-test-results-${{ inputs.project-name }}
+          path: ${{ runner.temp }}/postman-junit/*.xml
+          if-no-files-found: warn
+
+      # ---------- 6. Human-readable summary ----------
+      - name: Write run summary
+        if: always()
+        shell: bash
+        env:
+          WS_URL: ${{ steps.onboard.outputs.workspace-url }}
+          SPEC_ID: ${{ steps.onboard.outputs.spec-id }}
+          COLS: ${{ steps.onboard.outputs.collections-json }}
+          ENVS: ${{ steps.onboard.outputs.environment-uids-json }}
+          MOCK: ${{ steps.onboard.outputs.mock-url }}
+          MONITOR: ${{ steps.onboard.outputs.monitor-id }}
+          COMMIT: ${{ steps.onboard.outputs.commit-sha }}
+          B_OUT: ${{ steps.onboard.outputs.bootstrap-outcome }}
+          R_OUT: ${{ steps.onboard.outputs.repo-sync-outcome }}
+          T_FAIL: ${{ steps.tests.outputs.failed }}
+        run: |
+          {
+            echo "## Postman onboarding: ${{ inputs.project-name }}"
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Workspace | ${WS_URL:-none} |"
+            echo "| Spec ID | ${SPEC_ID:-none} |"
+            echo "| Collections | \`${COLS:-none}\` |"
+            echo "| Environments | \`${ENVS:-none}\` |"
+            echo "| Mock URL | ${MOCK:-none} |"
+            echo "| Monitor ID | ${MONITOR:-none} |"
+            echo "| Generated commit | ${COMMIT:-none} |"
+            echo "| Bootstrap / repo-sync outcome | ${B_OUT:-?} / ${R_OUT:-?} |"
+            echo "| Tests had failures | ${T_FAIL:-not run} (gate: ${{ inputs.test-gate }}, target: ${{ inputs.test-target }}) |"
+            echo
+            echo "Onboarding success means the assets exist. It does not mean the API is healthy: read the JUnit results."
+          } >> "$GITHUB_STEP_SUMMARY"
